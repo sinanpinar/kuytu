@@ -1,0 +1,58 @@
+# =============================================================================
+# Build context is ./frontend (docker-compose.yml: `context: ./frontend`).
+#
+# `COPY . .` in the builder stage means this file decides what reaches the image:
+# keep it to source, package manifests and configuration only.
+#
+# Patterns are matched from the context root, so nested artefacts need `**/`.
+# =============================================================================
+
+# ── Dependencies and build output ─────────────────────────────────────────
+node_modules/
+**/node_modules/
+.next/
+**/.next/
+**/out/
+**/build/
+**/dist/
+**/coverage/
+**/*.tsbuildinfo
+next-env.d.ts
+.vercel/
+**/.vercel/
+
+# ── Test and audit artefacts ──────────────────────────────────────────────
+**/test-results/
+**/playwright-report/
+**/blob-report/
+**/.lighthouseci/
+
+# ── Secrets ───────────────────────────────────────────────────────────────
+.env
+.env.*
+**/*.pem
+**/*.key
+.clineignore
+.mcp.json
+
+# ── Host bytecode (frontend/scripts holds Python helpers) ─────────────────
+**/__pycache__/
+**/*.py[cod]
+**/.ruff_cache/
+**/.pytest_cache/
+
+# ── VCS / IDE / OS / logs / Docker metadata ───────────────────────────────
+.git
+.github
+.gitignore
+.dockerignore
+Dockerfile
+.idea
+.vscode
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+*.log
+

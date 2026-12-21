@@ -1,0 +1,52 @@
+[package]
+name = "kuytu-api"
+description = "Kuytu HTTP API — axum server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "kuytu-api"
+path = "src/main.rs"
+
+# The arq replacement (wave W9): the same nine scheduled jobs, no HTTP surface.
+[[bin]]
+name = "kuytu-worker"
+path = "src/bin/worker.rs"
+
+# The operator CLI (ADR-069): the Python `app.cli` replacement, since the API deliberately cannot
+# mint a machine credential or bootstrap the first admin.
+[[bin]]
+name = "kuytu-admin"
+path = "src/bin/admin.rs"
+
+[dependencies]
+hmac = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+kuytu-core = { path = "../kuytu-core" }
+axum = { workspace = true }
+tokio = { workspace = true }
+tower = { workspace = true }
+tower-http = { workspace = true }
+http = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { workspace = true }
+redis = { workspace = true }
+tracing = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+anyhow = { workspace = true }
+regex = { workspace = true }
+lettre = { workspace = true }
+# The NOWPayments provider is an HTTP client; rustls keeps the image free of OpenSSL.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# The OpenAPI document is generated from the handlers, so the frozen contract can gate this
+# server exactly as it gates the Python one (ADR-060, wave W2).
+utoipa = { version = "6", features = ["preserve_order"] }
+
+[dev-dependencies]
+tokio = { workspace = true }

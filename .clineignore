@@ -1,0 +1,63 @@
+# =============================================================================
+# Cline context exclusions.
+#
+# Files matched here are never read into the model's context: secrets stay off
+# the wire, dependency and build trees keep prompts small, and generated
+# artefacts are skipped. Everything needed to work on the project stays
+# readable: docs/, tests/, app/, src/, alembic/, requirements/ and every
+# .env.example template.
+# =============================================================================
+
+# ── Secrets and local-only client configuration ─────────────────────────────
+#.env
+#.env.*
+!.env.example
+*.pem
+*.key
+.mcp.json
+.vscode/mcp.json
+backups/
+docker-volumes/
+mysql/
+redis/
+*.sql
+*.sql.gz
+
+# ── Cline hooks may carry machine-specific tokens ───────────────────────────
+.clinerules/hooks/
+
+# ── Dependencies and build output ───────────────────────────────────────────
+node_modules/
+.next/
+out/
+build/
+dist/
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+*.tsbuildinfo
+next-env.d.ts
+# Generated lockfile: large, and never edited by hand.
+package-lock.json
+
+# ── Test, coverage and tool artefacts ───────────────────────────────────────
+test-results/
+playwright-report/
+blob-report/
+.lighthouseci/
+coverage/
+htmlcov/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+
+# ── VCS, IDE, OS and logs ───────────────────────────────────────────────────
+.git/
+.idea/
+.vscode/
+*.log
+logs/
+.DS_Store
+Thumbs.db

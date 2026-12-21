@@ -1,0 +1,309 @@
+name: CI
+
+# Three jobs, each one runnable on its own:
+#   rust     — the backend: fmt, clippy, the unit tests and the line-coverage gate
+#   backend  — the pytest specs against the Rust API (the single compose stack, profile test)
+#   frontend — typecheck, lint, formatting and the legal configuration gate for the Next.js app
+#   browser  — the Playwright suite; nightly, because it needs ~33 minutes
+#
+# Since the cutover (ADR-069/070) the API and the worker are the Rust binaries; the ruff/mypy
+# steps retired with the Python implementation. The `rust` job is the quality floor, and since
+# ADR-107 its test step is `cargo llvm-cov` rather than `cargo test` — the same suite plus a line
+# floor. That gate covers the unit-testable core only; the API surface is covered by the pytest
+# job, which cannot produce a Rust profile.
+#
+# Every secret is generated per run. Nothing here is deployed and nothing persists between jobs,
+# so a stored secret would only add a way to leak one; `SETTINGS_ENCRYPTION_KEY` has to be a real
+# 32-byte key because the API refuses to start without a usable one.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # The suites never reach a real relay or a real payment provider on a runner.
+  APP_ENV: development
+
+jobs:
+  rust:
+    name: Rust workspace (fmt, clippy, tests, coverage)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      # No toolchain override on purpose: the workspace declares `rust-version = 1.85` and the
+      # runner's stable toolchain satisfies it, so `rust-toolchain.toml` would only add a file to
+      # keep in step.
+      - name: Toolchain
+        run: |
+          rustc --version
+          cargo --version
+          # `cargo llvm-cov` drives `llvm-cov`/`llvm-profdata` from this component, not from PATH.
+          rustup component add llvm-tools-preview
+          rustc --print sysroot
+
+      # `backend/target` used to be cached here. It is not any more: the instrumented tree
+      # (`target/llvm-cov-target`, 2.7 GB) plus the ordinary one came to ~21 GB, and a repository
+      # gets 10 GB of cache in total — the save would spend minutes uploading and then evict
+      # another job's entry. Restoring the cargo home is what removes the wait that matters
+      # (downloading and compiling dependencies); a cold instrumented build was measured at 139 s.
+      - name: Cache cargo registry, git and installed binaries
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin
+          key: ${{ runner.os }}-cargo-${{ hashFiles('backend/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+
+      # Pinned, and skipped when the same version is already in the restored `~/.cargo/bin`.
+      # `--locked` builds the tool from the dependency versions its own release shipped with; a
+      # coverage number produced by an unpinned tool is a number nobody can reproduce.
+      - name: Install cargo-llvm-cov 0.9.2
+        run: |
+          if cargo llvm-cov --version 2>/dev/null | grep -qx 'cargo-llvm-cov 0.9.2'; then
+            echo "cargo-llvm-cov 0.9.2 already present"
+          else
+            cargo install cargo-llvm-cov --version 0.9.2 --locked
+          fi
+          cargo llvm-cov --version
+
+      - name: Formatting
+        working-directory: backend
+        run: cargo fmt --all -- --check
+
+      # `audit_log.action` and `target_type` are free text, so the filter UI's option list is
+      # generated from the writer calls and committed. A new action without a regeneration would
+      # leave the page offering a value nothing writes — the `cancelled` defect of ADR-115 — so the
+      # drift is a build failure rather than something an operator discovers (ADR-117).
+      - name: Audit vocabulary is in step with the writers
+        run: python3 backend/scripts/audit_vocabulary.py --check
+
+      - name: Lints
+        working-directory: backend
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      # Pure tests: no database, no Redis, no secrets. `compat_vectors` proves Rust reads the
+      # bcrypt / AES-256-GCM / HS256 / HMAC values the Python application wrote (ADR-060).
+      #
+      # The same run is the line-coverage gate (ADR-107). `cargo llvm-cov` **replaces** `cargo
+      # test` instead of joining it: it is `cargo test` with instrumentation, so the suite cannot
+      # pass here and fail there. Two invocations, one build and one test run — the first writes
+      # the lcov artefact, the second applies the floor and prints the summary table. In that
+      # order, because a failed floor stops the step and an operator still needs the report.
+      #
+      # What the number means: it covers the unit-testable core. 60 % of the lines are at 0 %
+      # because the pytest suite exercises them over HTTP and produces no Rust profile — so this
+      # is a ratchet against losing unit tests, not a statement about how much of the API is
+      # tested. The measured baseline and the floor's sensitivity are in ADR-107.
+      - name: Tests, the line-coverage gate and the lcov artefact
+        working-directory: backend
+        run: |
+          # `test-results/` is git-ignored, so a fresh checkout does not contain it and
+          # `--output-path ../test-results/...` failed with `No such file or directory (os error 2)`
+          # *after* all 154 tests had passed — a green suite and a red job. `scripts/run-tests.sh
+          # --coverage` always made the directory itself, which is exactly why only CI was red
+          # (ADR-110).
+          mkdir -p ../test-results
+
+          cargo llvm-cov --workspace --all-targets \
+            --ignore-filename-regex 'src/(main\.rs|bin/)' \
+            --lcov --output-path ../test-results/rust-coverage.lcov
+
+          cargo llvm-cov report \
+            --ignore-filename-regex 'src/(main\.rs|bin/)' \
+            --fail-under-lines 11.5
+
+      # `always()`: a red gate is exactly when somebody wants the per-file table.
+      - name: Keep the coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-coverage
+          path: test-results/rust-coverage.lcov
+          retention-days: 7
+          if-no-files-found: ignore
+
+  backend:
+    name: API suite against the Rust server
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create the environment file
+        run: |
+          cp .env.example .env
+          python3 - <<'PY'
+          import base64
+          import secrets
+          from pathlib import Path
+
+          generated = {
+              "SECRET_KEY": secrets.token_urlsafe(48),
+              "JWT_SECRET": secrets.token_urlsafe(48),
+              "SETTINGS_ENCRYPTION_KEY": base64.urlsafe_b64encode(secrets.token_bytes(32)).decode(),
+              "WEBHOOK_SECRET": secrets.token_urlsafe(32),
+              "DB_ROOT_PASSWORD": secrets.token_urlsafe(24),
+              "DB_PASSWORD": secrets.token_urlsafe(24),
+              "E2E_ADMIN_PASSWORD": "CiPassw0rd!" + secrets.token_hex(4),
+              "E2E_PASSWORD": "CiPassw0rd!" + secrets.token_hex(4),
+          }
+
+          lines = []
+          for line in Path(".env").read_text().splitlines():
+              key = line.split("=", 1)[0].strip()
+              if key in generated:
+                  lines.append(f"{key}={generated[key]}")
+              else:
+                  lines.append(line)
+          Path(".env").write_text("\n".join(lines) + "\n")
+          PY
+
+      - name: Compose files are valid
+        run: |
+          # A YAML or anchor mistake is a deployment failure that no test would catch, so the
+          # file is validated before anything is built (base services and the test profile).
+          docker compose config -q
+          docker compose --profile test config -q
+          echo "base services: $(docker compose config --services | sort | tr '\n' ' ')"
+
+      - name: API suite
+        # The single compose stack (profile test) carries the runners; the suite runs against it.
+        run: scripts/run-tests.sh --only api
+
+      # When a step fails, the first question is always "which container said what". Without this,
+      # the only evidence is whatever the failing command happened to print before it died — and a
+      # stack trace from inside a container is not in that stream (F-100 cost a full round trip).
+      - name: Container logs on failure
+        if: failure()
+        run: |
+          for service in api worker web mysql redis; do
+            echo "===== ${service} ====="
+            docker compose --profile test logs --tail=200 --no-color "$service" || true
+          done
+
+      - name: Keep the test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: api-test-results
+          path: test-results/
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: OpenAPI parity against the frozen contract
+        run: |
+          docker compose --profile test exec -T api \
+            sh -c 'curl -fsS "http://127.0.0.1:${API_PORT}/openapi.json"' > /tmp/live-openapi.json
+          python3 backend/scripts/openapi_parity.py --live /tmp/live-openapi.json --require-complete
+
+      - name: Stop the stack
+        if: always()
+        run: |
+          COMPOSE_PROFILES=test docker compose down -v
+
+  frontend:
+    name: Web type check, lint and format
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - run: npm ci
+
+      # `typecheck` runs `next typegen` first, so the generated route types exist.
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm run format:check
+
+      # Two questions, two exit codes (ADR-079). A drift between `LEGAL_DOCUMENTS.version` and the
+      # backend's `DEFAULT_TERMS_VERSION` always fails: a stored acceptance would then name a
+      # document that was never published. An *unset* operator value does not fail, because the
+      # published pages omit what they cannot fill — until the operator has filled
+      # `src/lib/legal/operator.json`, at which point the repository variable
+      # `LEGAL_CONFIG_COMPLETE=true` turns the same script into the launch gate. Set the variable in
+      # the same commit that fills the file.
+      - name: Legal configuration
+        env:
+          LEGAL_CONFIG_COMPLETE: ${{ vars.LEGAL_CONFIG_COMPLETE }}
+        run: |
+          if [ "$LEGAL_CONFIG_COMPLETE" = "true" ]; then
+            npm run check:legal -- --require-complete
+          else
+            npm run check:legal
+          fi
+
+  browser:
+    name: Browser suite (nightly)
+    # A pull request waits for the API job instead: 33 minutes on every push is too slow to be
+    # useful, and the suite is the same one the API job exercises end to end.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create the environment file
+        run: |
+          cp .env.example .env
+          python3 - <<'PY'
+          import base64
+          import secrets
+          from pathlib import Path
+
+          generated = {
+              "SECRET_KEY": secrets.token_urlsafe(48),
+              "JWT_SECRET": secrets.token_urlsafe(48),
+              "SETTINGS_ENCRYPTION_KEY": base64.urlsafe_b64encode(secrets.token_bytes(32)).decode(),
+              "WEBHOOK_SECRET": secrets.token_urlsafe(32),
+              "DB_ROOT_PASSWORD": secrets.token_urlsafe(24),
+              "DB_PASSWORD": secrets.token_urlsafe(24),
+              "E2E_ADMIN_PASSWORD": "CiPassw0rd!" + secrets.token_hex(4),
+              "E2E_PASSWORD": "CiPassw0rd!" + secrets.token_hex(4),
+              "E2E_UID": "1001",
+              "E2E_GID": "1001",
+          }
+
+          lines = []
+          for line in Path(".env").read_text().splitlines():
+              key = line.split("=", 1)[0].strip()
+              if key in generated:
+                  lines.append(f"{key}={generated[key]}")
+              else:
+                  lines.append(line)
+          Path(".env").write_text("\n".join(lines) + "\n")
+          PY
+
+      - name: Browser suite
+        run: scripts/run-tests.sh --down
+
+      - name: Keep the traces and screenshots
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-results
+          path: test-results/
+          retention-days: 7

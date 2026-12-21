@@ -1,0 +1,113 @@
+# =============================================================================
+# Kuytu — Rust backend workspace (ADR-060)
+#
+# The migration target for the Python/FastAPI backend. It lives beside `backend/`
+# until the cutover (wave W10) switches `docker-compose.yml` over to these images.
+# The database schema, the HTTP contract and the on-disk secret formats are frozen:
+# this workspace reads what the Python application already wrote.
+# =============================================================================
+
+[workspace]
+resolver = "3"
+members = ["crates/kuytu-core", "crates/kuytu-api"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "proprietary"
+publish = false
+
+[workspace.dependencies]
+# HTTP
+axum = { version = "0.8", features = ["macros"] }
+tokio = { version = "1", features = ["full"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.7", features = ["cors"] }
+http = "1"
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+# `preserve_order` keeps JSON key order identical to the Python responses (serde_json sorts
+# keys by default); the contract is compared byte-for-byte in the conformance suite.
+serde_json = { version = "1", features = ["preserve_order"] }
+
+# Data
+sqlx = { version = "0.9", default-features = false, features = [
+    "runtime-tokio",
+    "mysql",
+    # MySQL 8's default `caching_sha2_password` cannot complete a plaintext handshake without the
+    # RSA exchange, and sqlx's `mysql-rsa` feature does not resolve against this workspace's
+    # `aes-gcm`/`ctutils` pin. TLS is the supported answer: the MySQL image generates a self-signed
+    # certificate, `DB_SSL_MODE=required` encrypts without verification, and a managed server can
+    # use `verify_ca` with its own CA (ADR-069).
+    "tls-rustls",
+    "chrono",
+    "rust_decimal",
+    "macros",
+    "migrate",
+    "json",
+    "uuid",
+] }
+redis = { version = "1", features = ["tokio-comp", "connection-manager"] }
+
+# Crypto — must reproduce the Python formats byte for byte (ADR-060)
+jsonwebtoken = { version = "11", default-features = false, features = ["rust_crypto"] }
+bcrypt = "0.19"
+aes-gcm = "0.11"
+base64 = "0.23"
+hmac = "0.13"
+sha2 = "0.11"
+hex = "0.4"
+getrandom = "0.3"
+
+# Observability / errors / config
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+thiserror = "2"
+anyhow = "1"
+dotenvy = "0.15"
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+# Input sanitisation for the registration surface (wave W2).
+regex = "1"
+lettre = { version = "0.11", default-features = false, features = [
+    "builder",
+    "tokio1",
+    "smtp-transport",
+    "pool",
+    "hostname",
+    "tokio1-rustls-tls",
+    "rustls-tls",
+] }
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+# Coverage instrumentation for the API process (ADR-108). Shaped like `release` because the code
+# that ships is the code worth measuring, with four deliberate differences — each one is required,
+# not a preference:
+#
+#   strip = "none"        llvm-cov reads the coverage mapping out of the symbol table; the release
+#                         profile deletes exactly that, so an instrumented release build without
+#                         this line reports nothing.
+#   debug = "line-tables-only"
+#                         line numbers without full debuginfo: all a line-coverage report needs, and
+#                         a fraction of the build time and disk.
+#   lto = false           instrumentation and thin LTO fight each other: every rebuild becomes a
+#                         whole-program rebuild, and the report names un-mangled symbols.
+#   panic = "unwind"      the release profile aborts, and a panic in one request would kill the
+#                         process *before* the profile is flushed — losing every request that ran.
+#                         A coverage run must survive a panicking handler to report on it.
+#
+# A separate profile rather than a flag on `release` so the shipped image cannot accidentally pick
+# it up: `docker build` builds `--profile release --locked`, which is untouched.
+[profile.coverage]
+inherits = "release"
+strip = "none"
+debug = "line-tables-only"
+lto = false
+codegen-units = 16
+panic = "unwind"

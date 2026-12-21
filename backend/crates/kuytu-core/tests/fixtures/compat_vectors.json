@@ -1,0 +1,15 @@
+{
+  "_comment": "Test-only vectors produced by the Python application's own libraries (bcrypt, cryptography AESGCM, PyJWT). Every secret here is a throwaway fixture, never a real credential. Regenerate with backend/scripts/generate-compat-vectors.py inside the api container.",
+  "jwt_secret": "test-jwt-secret-do-not-use-in-production",
+  "encryption_key_b64": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+  "aes_plaintext": "integration-secret-value",
+  "aes_payload": "AAECAwQFBgcICQoLLmyifqKXo2_kLvmmwowbH-aiqkKRFyoZ0AJMPudzWSmq7YDWCEoGVQ==",
+  "bcrypt_password": "Correct-Horse-9!",
+  "bcrypt_hash": "$2b$10$CX56qXyv2gxcTrjo7lzljulqL.K2BOpGQHeWXFlKchSpbn7QXFrGu",
+  "jwt": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI0MiIsInJvbGUiOiJhZG1pbiIsImlhdCI6MTc5NDQ4MjEyMSwiZXhwIjoyNDI1MjAyMTIxfQ.3buoYKBl_5U9u9bCfH0NbRdDWMAnUUU1czbxGvOGXPk",
+  "jwt_expected_sub": "42",
+  "jwt_expected_role": "admin",
+  "hmac_binding": "42",
+  "hmac_code": "123456",
+  "hmac_digest": "9baac270309a623e2fd14a0edee3f5e2c88071dc73dbc3fc3a32d6771efcc496"
+}

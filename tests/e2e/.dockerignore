@@ -1,0 +1,20 @@
+# =============================================================================
+# Build context is ./tests/e2e (docker-compose.yml: `context: ./tests/e2e`).
+#
+# The image only needs package.json, the TypeScript specs and the Playwright
+# configuration; `COPY . .` must not drag in host node_modules or previous runs.
+# =============================================================================
+node_modules/
+test-results/
+playwright-report/
+blob-report/
+.lighthouseci/
+.env
+.env.*
+*.log
+.DS_Store
+Thumbs.db
+.git/
+.gitignore
+.dockerignore
+Dockerfile

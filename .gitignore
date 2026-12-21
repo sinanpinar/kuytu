@@ -1,0 +1,99 @@
+# =============================================================================
+# Kuytu — single repository-wide ignore file.
+# Sub-directory .gitignore files are deliberately not used: every path below is
+# anchored to the repository root only where it must be, and otherwise matches
+# at any depth, so one file covers backend/, frontend/ and tests/ alike.
+# =============================================================================
+
+# ── Agent configuration and memory bank ────────────────────────────────────
+# Kept on disk, never versioned (2026-12-21: the fork no longer tracks its
+# former project memory or agent rules in git).
+.clinerules/
+memory-bank/
+
+# ── Environment ────────────────────────────────────────────────────────────
+# Only the documented templates are tracked; real values never enter git.
+.env
+.env.*
+!.env.example
+
+# ── Node / Next.js ─────────────────────────────────────────────────────────
+node_modules/
+.next/
+out/
+build/
+dist/
+*.tsbuildinfo
+next-env.d.ts
+.vercel/
+# Yarn Berry / Plug'n'Play artefacts (releases are the one thing kept).
+.pnp
+.pnp.*
+.yarn/*
+!.yarn/patches
+!.yarn/plugins
+!.yarn/releases
+!.yarn/versions
+
+# ── Python ─────────────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+*.egg
+
+# ── Rust (the backend, ADR-060/ADR-071) ──────────────────────────────────
+# `cargo build` output; the whole `target/` tree is ~13 GB and never versioned.
+# `Cargo.lock` *is* tracked: the image builds with `--locked`.
+/backend/target/
+# LLVM instrumentation profiles (ADR-108). An instrumented binary writes `default_<hash>_0_<pid>
+# .profraw` into its working directory when `LLVM_PROFILE_FILE` is unset, so running one by hand
+# leaves them beside the crate. 43 of them (18 MB) appeared during the coverage work.
+*.profraw
+*.profdata
+
+# ── Test, coverage and tool caches ────────────────────────────────────────
+test-results/
+playwright-report/
+blob-report/
+.lighthouseci/
+coverage/
+htmlcov/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+
+# ── IDE ────────────────────────────────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# ── OS ─────────────────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+
+# ── Logs ───────────────────────────────────────────────────────────────────
+*.log
+*-debug.log*
+logs/
+
+# ── Data, backups and deployment secrets ──────────────────────────────────
+# Docker volumes that may be bind-mounted into the repository.
+mysql/
+redis/
+docker-volumes/
+backups/
+*.sql
+*.sql.gz
+# …but a migration is source, not a dump: `sqlx::migrate!` embeds these files at build time, so an
+# ignored migration means a fresh clone cannot even compile (and a deploy would ship an empty
+# schema). Both rules are anchored: the negation only re-includes the migrations directory.
+!backend/migrations/*.sql
+*.pem
+*.key
+# Local MCP client configuration (contains API keys for n8n and BTCPay).
+.mcp.json
+.vscode/mcp.json

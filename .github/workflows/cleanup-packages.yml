@@ -1,0 +1,64 @@
+name: Cleanup packages
+
+# GHCR storage on a private repository is metered (500 MB on the free plan) and every deploy adds
+# roughly 150 MB. Without this job the second or third deploy fills the quota and pushes start to
+# fail (ADR-086). Keeping the newest N versions keeps N rollback targets alive.
+
+on:
+  schedule:
+    - cron: "0 4 * * 1"     # Mondays, 04:00 UTC — after the nightly CI run
+  workflow_dispatch:
+    inputs:
+      keep:
+        description: "How many versions to keep per package"
+        required: false
+        default: "5"
+        type: string
+
+permissions:
+  packages: write
+
+env:
+  KEEP: ${{ inputs.keep || '5' }}
+
+jobs:
+  prune:
+    name: Prune ${{ matrix.package }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [kuytu-api, kuytu-worker, kuytu-web]
+    steps:
+      # The REST API is used directly: fewer moving parts than a third-party action, and the
+      # response shape is documented.
+      - name: Delete all but the newest ${{ env.KEEP }} versions
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
+          PACKAGE: ${{ matrix.package }}
+        run: |
+          set -euo pipefail
+
+          # container packages live under the user namespace for a personal account
+          api="https://api.github.com/users/${OWNER}/packages/container/${PACKAGE}/versions?per_page=100"
+          versions="$(curl -sfL -H "Authorization: Bearer ${GH_TOKEN}" \
+                        -H "Accept: application/vnd.github+json" "${api}")" || {
+            echo "::notice::${PACKAGE} not found yet — nothing to prune"; exit 0; }
+
+          total="$(printf '%s' "${versions}" | jq 'length')"
+          echo "${PACKAGE}: ${total} version(s), keeping ${KEEP}"
+
+          printf '%s' "${versions}" \
+            | jq -r --argjson keep "${KEEP}" 'sort_by(.created_at) | reverse | .[$keep:][] | .id' \
+            | while read -r id; do
+                [ -z "${id}" ] && continue
+                echo "deleting version ${id}"
+                curl -sfL -X DELETE -H "Authorization: Bearer ${GH_TOKEN}" \
+                  -H "Accept: application/vnd.github+json" \
+                  "https://api.github.com/users/${OWNER}/packages/container/${PACKAGE}/versions/${id}" \
+                  || echo "::warning::could not delete ${PACKAGE}/${id}"
+              done
+
+          echo "done with ${PACKAGE}"

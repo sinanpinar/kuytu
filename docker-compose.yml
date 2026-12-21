@@ -1,0 +1,355 @@
+# =============================================================================
+# Kuytu — the stack: mysql, redis, api, worker, web, cloudflared.
+#
+# This is the only compose file (2026-12-21: the test/prod/coverage overlays were
+# removed). `docker compose up -d` brings up the six services: the product plus the
+# Cloudflare Tunnel connector that publishes it on kuytu.space / api.kuytu.space.
+#
+#   cloudflared   the Cloudflare Tunnel connector; routes kuytu.space -> web:3000 and
+#                 api.kuytu.space -> api:8000 inside this network. It needs TUNNEL_TOKEN
+#                 in `.env` and the two public hostnames configured on the Cloudflare
+#                 side. TLS terminates at Cloudflare. With an empty token the connector
+#                 exits and restarts (unless-stopped) — the rest of the stack is unaffected.
+#
+# The three **test** services (`test-admin`, `api-tests`, `e2e`) live behind
+# `profiles: ["test"]`, so a bare `docker compose up -d` never starts them. They run
+# against *this* project and this database; `scripts/run-tests.sh` selects them with
+# `--profile test`.
+#
+# Everything is configured from the repository-root `.env`, which compose reads for
+# interpolation and passes to the containers as `env_file`. Business settings (coins,
+# limits, rate limits, SMTP, automation policy) are not here at all: they live in
+# MySQL and are edited in Admin → Settings / Admin → Integrations.
+# =============================================================================
+
+x-logging: &default-logging
+  driver: "json-file"
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+# In-network values that differ from a host run. Only topology lives here.
+x-backend-docker-env: &backend-docker-env
+  DB_HOST: mysql
+  DB_PORT: "3306"
+  DB_NAME: ${DB_NAME}
+  DB_USER: ${DB_USER}
+  DB_PASSWORD: ${DB_PASSWORD}
+  # MySQL 8's default `caching_sha2_password` needs the RSA exchange or TLS. sqlx's
+  # RSA backend does not resolve in this workspace, so the connection is encrypted:
+  # the image's self-signed certificate is accepted under `required` (encrypted, not
+  # verified). A managed server uses `verify_ca` with its own CA. ADR-069.
+  DB_SSL_MODE: required
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+  REDIS_PASSWORD: ${REDIS_PASSWORD}
+  REDIS_DB: ${REDIS_DB}
+  API_HOST: ${API_HOST}
+  API_PORT: ${API_PORT}
+  API_HEALTHCHECK_URL: ${API_HEALTHCHECK_URL}
+  SETTINGS_ENCRYPTION_KEY: ${SETTINGS_ENCRYPTION_KEY}
+  SITE_URL: ${SITE_URL}
+
+services:
+  mysql:
+    image: mysql:8.4
+    container_name: kuytu-mysql
+    restart: unless-stopped
+    # Binary logging is on by default in 8.4, and it refuses `CREATE TRIGGER` to anything but
+    # SUPER. `tests/api/test_money_atomicity.py` installs a `BEFORE INSERT` trigger on
+    # `notifications` to fail one write inside a purchase and prove the whole request rolled back
+    # (B-90, B-94). The suites share this server on a development machine (ADR-105), so the flag
+    # lives here rather than only in the isolated overlay. It grants trigger creation to the schema's
+    # own user; nothing else changes.
+    command: ["--log-bin-trust-function-creators=ON"]
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${DB_NAME}
+      MYSQL_USER: ${DB_USER}
+      MYSQL_PASSWORD: ${DB_PASSWORD}
+    ports:
+      - "${BIND_ADDRESS}:${MYSQL_HOST_PORT}:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      # TCP, not the socket: during first boot the image runs a temporary server on a
+      # socket only, so a socket ping reports "healthy" before the real server accepts
+      # connections and the API's first migration attempt would fail and retry.
+      test: ["CMD-SHELL", 'mysqladmin ping -h 127.0.0.1 --silent']
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+    logging: *default-logging
+
+  redis:
+    image: redis:7.4-alpine
+    container_name: kuytu-redis
+    restart: unless-stopped
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+    command:
+      [
+        "sh",
+        "-c",
+        'exec redis-server $${REDIS_PASSWORD:+--requirepass "$$REDIS_PASSWORD"}',
+      ]
+    ports:
+      - "${BIND_ADDRESS}:${REDIS_HOST_PORT}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          'redis-cli $${REDIS_PASSWORD:+-a "$$REDIS_PASSWORD"} ping',
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    logging: *default-logging
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      # The Dockerfile publishes three binaries; `api` runs the HTTP server (ADR-069).
+      target: api
+      args:
+        API_PORT: ${API_PORT}
+    container_name: kuytu-api
+    restart: unless-stopped
+    env_file: ./.env
+    environment:
+      <<: *backend-docker-env
+    networks:
+      - default
+    ports:
+      - "${BIND_ADDRESS}:${API_HOST_PORT}:${API_PORT}"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      # `/ready` checks MySQL and Redis, so "healthy" really means "can serve traffic".
+      test: ["CMD", "curl", "-fsS", "${API_HEALTHCHECK_URL}"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+    logging: *default-logging
+
+  worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      # The arq replacement: the same runtime, `target: worker`, no HTTP (ADR-068).
+      target: worker
+    container_name: kuytu-worker
+    restart: unless-stopped
+    env_file: ./.env
+    environment:
+      <<: *backend-docker-env
+      # The API owns the schema; the worker waits for its health instead of racing it.
+      RUN_MIGRATIONS: "0"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    # The image's ENTRYPOINT is `kuytu-worker`; the schedule is its default behaviour.
+    command: []
+    healthcheck:
+      disable: true
+    logging: *default-logging
+
+  web:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_SITE_URL: ${SITE_URL}
+        # Satisfies server-env validation during the build; the runtime value below is the
+        # one the standalone server actually uses. Falls back to the in-network API URL.
+        API_BASE_URL: ${API_INTERNAL_URL}
+        COOKIE_SECURE: ${COOKIE_SECURE}
+        TRUST_UPSTREAM_PROXY: "1"
+        WEB_PORT: ${WEB_PORT}
+    container_name: kuytu-web
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      # Server-side only: the browser reaches the API through the BFF, so service-to-service
+      # traffic stays on the Docker network (http://api:8000) instead of looping out through
+      # https://api.kuytu.com.
+      API_BASE_URL: ${API_INTERNAL_URL}
+      # Public origin of the web app (https://kuytu.com); inlined at build time above.
+      NEXT_PUBLIC_SITE_URL: ${SITE_URL}
+      COOKIE_SECURE: ${COOKIE_SECURE}
+      TRUST_UPSTREAM_PROXY: "1"
+      # Development-only payment simulation stays off in containers.
+      DEV_PAYMENTS: "0"
+      # The mock webhook signs with the same single secret the API uses.
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET}
+      # Search-console ownership tags (optional; empty omits the tag).
+      GOOGLE_SITE_VERIFICATION: ${GOOGLE_SITE_VERIFICATION:-}
+      BING_SITE_VERIFICATION: ${BING_SITE_VERIFICATION:-}
+      # Ad network: `1` emits `frame-src 'self' https:`, anything else emits no `frame-src` at all.
+      # Which network fills which slot is an Admin -> Advertising setting, not an environment one.
+      AD_NETWORK: ${AD_NETWORK:-0}
+      # The publisher id `/ads.txt` authorises; empty answers a comment-only file.
+      ADS_TXT_PUBLISHER_ID: ${ADS_TXT_PUBLISHER_ID:-}
+      # The chapter reader's bottom band. Off unless `1`: it is the most intrusive placement, it
+      # always carries a close button, and a dismissal holds for the session (ADR-133).
+      NEXT_PUBLIC_AD_STICKY: ${NEXT_PUBLIC_AD_STICKY:-0}
+      PORT: ${WEB_PORT}
+      HOSTNAME: ${WEB_HOST}
+    ports:
+      - "${BIND_ADDRESS}:${WEB_HOST_PORT}:${WEB_PORT}"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "${WEB_HEALTHCHECK_URL}"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging: *default-logging
+
+  # ── Cloudflare Tunnel connector ──────────────────────────────────────────
+  #
+  # No profile on purpose: `docker compose up -d` publishes the site through the tunnel
+  # (2026-12-21). The public hostnames (kuytu.space -> http://web:3000,
+  # api.kuytu.space -> http://api:8000) are configured in Cloudflare Zero Trust; this
+  # container only needs the tunnel token. The image is distroless (no shell, no curl),
+  # so it cannot carry a healthcheck: `restart: unless-stopped` plus `depends_on` is the
+  # mechanism. Pin the tag instead of `latest` so a restart cannot silently upgrade it.
+  cloudflared:
+    image: cloudflare/cloudflared:2026.12.2
+    container_name: kuytu-cloudflared
+    restart: unless-stopped
+    command: ["tunnel", "--no-autoupdate", "run"]
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN}
+    depends_on:
+      api:
+        condition: service_healthy
+      web:
+        condition: service_healthy
+    networks:
+      - default
+    healthcheck:
+      disable: true
+    logging: *default-logging
+
+  # ── Test services (profile `test`; never part of a running product) ──────
+  #
+  # They run against **this** project: same database, same Redis, same API container.
+  # `docker compose --profile test ...` (or `scripts/run-tests.sh`) selects them.
+
+  # Bootstraps the first admin, which cannot be created over HTTP. Idempotent: it promotes
+  # an existing account and leaves its password alone.
+  test-admin:
+    profiles: ["test"]
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      # The CLI lives in the API image; only the entrypoint changes.
+      target: api
+      args:
+        API_PORT: ${API_PORT}
+    env_file: ./.env
+    environment:
+      <<: *backend-docker-env
+      # The API above already migrated this database.
+      RUN_MIGRATIONS: "0"
+    depends_on:
+      api:
+        condition: service_healthy
+    entrypoint: ["kuytu-admin"]
+    command:
+      - create-admin
+      - --email
+      - ${E2E_ADMIN_EMAIL}
+      - --username
+      - ${E2E_ADMIN_USERNAME}
+      - --password
+      - ${E2E_ADMIN_PASSWORD}
+    networks:
+      - default
+    restart: "no"
+
+  # The API suite: its own image (no application package) with the specs mounted.
+  api-tests:
+    profiles: ["test"]
+    build:
+      context: ./tests/api
+      dockerfile: Dockerfile
+    env_file: ./.env
+    environment:
+      <<: *backend-docker-env
+      API_BASE_URL: ${API_INTERNAL_URL}
+      API_SERVICE_HOST: api
+      WEB_BASE_URL: ${WEB_INTERNAL_URL}
+      E2E_ADMIN_EMAIL: ${E2E_ADMIN_EMAIL}
+      E2E_ADMIN_PASSWORD: ${E2E_ADMIN_PASSWORD}
+      E2E_PASSWORD: ${E2E_PASSWORD}
+      E2E_EMAIL_DOMAIN: ${E2E_EMAIL_DOMAIN}
+      CORS_TEST_ORIGIN: ${CORS_TEST_ORIGIN}
+    volumes:
+      # Mounted, so editing a spec runs without rebuilding the image.
+      - ./tests/api:/tests:ro
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - default
+    restart: "no"
+
+  # The browser suite, driving Chromium against the production Next.js build.
+  e2e:
+    profiles: ["test"]
+    build:
+      context: ./tests/e2e
+      dockerfile: Dockerfile
+    # Run as the host user so the artefacts it writes are not root-owned.
+    user: "${E2E_UID}:${E2E_GID}"
+    environment:
+      BASE_URL: ${WEB_INTERNAL_URL}
+      API_URL: ${API_INTERNAL_URL}
+      E2E_ADMIN_EMAIL: ${E2E_ADMIN_EMAIL}
+      E2E_ADMIN_PASSWORD: ${E2E_ADMIN_PASSWORD}
+      E2E_PASSWORD: ${E2E_PASSWORD}
+      E2E_EMAIL_DOMAIN: ${E2E_EMAIL_DOMAIN}
+      # The shared n8n instance calls the *public* API hostname, which serves the development
+      # stack: on the isolated stack that callback can never resolve, so the one spec that needs
+      # the round trip skips itself instead of waiting out its timeout (B-77).
+      E2E_SKIP_AI_ROUNDTRIP: "1"
+      # Read by `ads.spec.ts`: the spec skips itself unless a network is on, so CI never needs one.
+      AD_NETWORK: ${AD_NETWORK:-0}
+      CI: "1"
+    depends_on:
+      web:
+        condition: service_healthy
+    networks:
+      - default
+    volumes:
+      # Test code is mounted (not copied) so editing a spec does not need an image rebuild;
+      # node_modules stays in the image. Traces and screenshots land in ./test-results.
+      - ./tests/e2e/specs:/tests/specs:ro
+      - ./tests/e2e/support.ts:/tests/support.ts:ro
+      - ./tests/e2e/global-setup.ts:/tests/global-setup.ts:ro
+      - ./tests/e2e/global-teardown.ts:/tests/global-teardown.ts:ro
+      - ./tests/e2e/playwright.config.ts:/tests/playwright.config.ts:ro
+      - ./test-results:/test-results
+    logging: *default-logging
+    restart: "no"
+
+# Named volumes are namespaced by COMPOSE_PROJECT_NAME; renaming the project starts from
+# an empty database (ADR-057).
+volumes:
+  mysql_data:
+  redis_data:

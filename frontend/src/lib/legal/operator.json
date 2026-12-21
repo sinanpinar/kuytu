@@ -1,0 +1,28 @@
+{
+  "_readme": [
+    "The one file an operator fills in. Every legal page reads its identity and contact values from here.",
+    "A null or empty value is never rendered as a placeholder: the sentence, table row or contact",
+    "channel that depends on it is simply omitted, so the published pages stay truthful before these",
+    "values are set. Run `npm run check:legal` to list what is still missing, and",
+    "`npm run check:legal -- --require-complete` as the launch gate (it exits 1 while any value below",
+    "is absent).",
+    "Filling this file is two steps: (1) replace the nulls and the empty array, (2) set the repository",
+    "variable LEGAL_CONFIG_COMPLETE=true so CI runs the same script with --require-complete from then",
+    "on. Until that variable exists, CI only reports the gaps and stays green.",
+    "`tradingName` is not here: it comes from the message catalogue (`app.name`), one fact, one place."
+  ],
+  "entity": {
+    "legalName": null,
+    "registrationNumber": null,
+    "addressLines": [],
+    "jurisdiction": null,
+    "governingLaw": null
+  },
+  "contacts": {
+    "support": { "email": "support@kuytu.com" },
+    "privacy": { "email": "support@kuytu.com" },
+    "legal": { "email": "support@kuytu.com" },
+    "dmca": { "email": "support@kuytu.com" },
+    "security": { "email": "support@kuytu.com" }
+  }
+}

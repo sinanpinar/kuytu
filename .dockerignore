@@ -1,0 +1,68 @@
+# =============================================================================
+# Root build context only.
+#
+# Docker resolves .dockerignore per build context, so this file applies solely to
+# an accidental `docker build .` from the repository root. Compose builds from
+# ./backend, ./frontend and ./tests/e2e, and each of those directories carries its
+# own .dockerignore — those are the ones that actually shape the images.
+#
+# Keep this list short but airtight: nothing secret and nothing generated may ever
+# be shipped to the daemon from here.
+# =============================================================================
+
+# ── VCS, agent config and documentation ───────────────────────────────────
+.git
+.github
+.gitignore
+.clinerules
+.clineignore
+docs
+tests
+
+# ── Dependency and build output ───────────────────────────────────────────
+**/node_modules
+**/.next
+**/out
+**/.venv
+**/__pycache__
+**/*.py[cod]
+**/*.egg-info
+
+# ── Test, coverage and tool caches ────────────────────────────────────────
+**/.pytest_cache
+**/.mypy_cache
+**/.ruff_cache
+**/.tox
+**/.coverage
+**/coverage
+**/htmlcov
+**/test-results
+**/playwright-report
+**/blob-report
+**/.lighthouseci
+
+# ── Secrets: environment files, keys, dumps and client config ─────────────
+**/.env
+**/.env.*
+!**/.env.example
+**/*.pem
+**/*.key
+**/*.sql
+**/*.sql.gz
+**/.mcp.json
+**/.vscode/mcp.json
+**/backups
+**/docker-volumes
+**/mysql
+**/redis
+
+# ── IDE / OS / logs ───────────────────────────────────────────────────────
+**/.vscode
+**/.idea
+**/*.swp
+**/*.swo
+**/*~
+**/.DS_Store
+**/Thumbs.db
+**/*.log
+

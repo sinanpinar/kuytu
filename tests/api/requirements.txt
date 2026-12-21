@@ -1,0 +1,11 @@
+# Dependencies of the API suite only (ADR-069).
+#
+# Pinned to the versions the Python application used, because the suite asserted byte-level
+# behaviour against them (timestamps, JSON shapes). `pymysql` is the SQLAlchemy driver, `pyjwt`
+# lets a scenario mint the token it expects, and `httpx` is the client under test.
+httpx==0.28.1
+sqlalchemy==2.0.36
+pymysql==1.1.1
+redis==5.2.1
+pyjwt==2.10.1
+pytest==8.3.4
